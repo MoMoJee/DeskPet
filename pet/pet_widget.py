@@ -257,6 +257,10 @@ class DesktopPet(QMainWindow):
         self.gesture_animation_loop = False  # 手势动画是否循环
         self.gesture_animation_duration = 0  # 手势动画持续时间（非循环动画）
 
+        # === 截图配置设置 ===
+        self.hide_pet_during_screenshot = False  # 截图时是否隐藏桌宠（默认隐藏）
+        self.screenshot_hide_delay = 200  # 隐藏后等待时间（毫秒）
+
         # 图片变换动画（缩放、旋转等）
         self.scale_factor = 1.0  # 当前缩放因子
         self.rotation_angle = 0.0  # 当前旋转角度
@@ -413,7 +417,21 @@ class DesktopPet(QMainWindow):
         hide_action.triggered.connect(self.hide)  # type: ignore
 
         # 分隔符
-        separator1 = tray_menu.addSeparator()
+        tray_menu.addSeparator()
+
+        # 截图配置
+        screenshot_menu = tray_menu.addMenu("📸 截图设置")
+
+        hide_pet_action = QAction("截图时隐藏桌宠", self)
+        hide_pet_action.setCheckable(True)
+        hide_pet_action.setChecked(self.hide_pet_during_screenshot)
+        hide_pet_action.triggered.connect(self.toggle_hide_pet_during_screenshot)  # type: ignore
+        screenshot_menu.addAction(hide_pet_action)
+
+        screenshot_menu.addSeparator()
+        help_action = QAction("三短击=全屏, 二短一长=选择", self)
+        help_action.setEnabled(False)
+        screenshot_menu.addAction(help_action)
 
         # 设置动作
         settings_action = QAction("设置", self)
@@ -424,7 +442,7 @@ class DesktopPet(QMainWindow):
         about_action.triggered.connect(self.show_about)  # type: ignore
 
         # 分隔符
-        separator2 = tray_menu.addSeparator()
+        tray_menu.addSeparator()
 
         # 退出动作
         quit_action = QAction("退出", self)
@@ -434,6 +452,7 @@ class DesktopPet(QMainWindow):
         tray_menu.addAction(show_action)
         tray_menu.addAction(hide_action)
         tray_menu.addSeparator()
+        tray_menu.addMenu(screenshot_menu)
         tray_menu.addAction(settings_action)
         tray_menu.addAction(about_action)
         tray_menu.addSeparator()
@@ -456,8 +475,7 @@ class DesktopPet(QMainWindow):
         # 设置动画定时器
         self.animation_timer.timeout.connect(self.update_animation)  # type: ignore
 
-        # TODO: 在这里加载动画帧
-        # 示例：加载动画序列图片
+        # 加载动画序列图片
         animation_folder = "resources/animations/idle"
         if os.path.exists(animation_folder):
             for filename in sorted(os.listdir(animation_folder)):
@@ -1310,6 +1328,22 @@ class DesktopPet(QMainWindow):
         settings_action = context_menu.addAction("设置")
         settings_action.triggered.connect(self.show_settings)  # type: ignore
 
+        # 添加截图配置子菜单
+        screenshot_menu = context_menu.addMenu("📸 截图设置")
+
+        # 截图时隐藏桌宠的选项
+        hide_pet_action = QAction("截图时隐藏桌宠", self)
+        hide_pet_action.setCheckable(True)
+        hide_pet_action.setChecked(self.hide_pet_during_screenshot)
+        hide_pet_action.triggered.connect(self.toggle_hide_pet_during_screenshot)  # type: ignore
+        screenshot_menu.addAction(hide_pet_action)
+
+        # 添加截图快捷键说明
+        screenshot_menu.addSeparator()
+        help_action = QAction("快捷键: 三短击=全屏, 二短一长=选择", self)
+        help_action.setEnabled(False)  # 只是说明，不可点击
+        screenshot_menu.addAction(help_action)
+
         about_action = context_menu.addAction("关于")
         about_action.triggered.connect(self.show_about)  # type: ignore
 
@@ -1323,6 +1357,47 @@ class DesktopPet(QMainWindow):
 
         # 在鼠标位置显示菜单
         context_menu.exec(event.globalPos())
+
+    def toggle_hide_pet_during_screenshot(self):
+        """切换截图时是否隐藏桌宠"""
+        self.hide_pet_during_screenshot = not self.hide_pet_during_screenshot
+        status = "隐藏" if self.hide_pet_during_screenshot else "显示"
+        print(f"截图时桌宠设置: {status}")
+
+        # 可选：显示临时提示
+        self.show_temporary_message(f"📸 截图时桌宠: {status}", 1500)
+
+    def show_temporary_message(self, message, duration=2000):
+        """显示临时消息"""
+        if hasattr(self, 'pet_label'):
+            # 保存当前内容
+            original_content = self.pet_label.text() if self.pet_label.text() else None
+            original_pixmap = self.pet_label.pixmap()
+            original_style = self.pet_label.styleSheet()
+
+            # 显示消息
+            self.pet_label.setText(message)
+            self.pet_label.setStyleSheet("""
+                QLabel {
+                    color: #2196F3;
+                    background-color: rgba(200, 230, 255, 220);
+                    border: 2px solid #2196F3;
+                    border-radius: 10px;
+                    padding: 10px;
+                    font-size: 11px;
+                    font-weight: bold;
+                }
+            """)
+
+            # 定时恢复原始内容
+            def restore_content():
+                if original_content:
+                    self.pet_label.setText(original_content)
+                elif original_pixmap:
+                    self.pet_label.setPixmap(original_pixmap)
+                self.pet_label.setStyleSheet(original_style)
+
+            QTimer.singleShot(duration, restore_content)
 
     def closeEvent(self, event):
         """窗口关闭事件"""
@@ -1854,15 +1929,21 @@ class DesktopPet(QMainWindow):
     def take_full_screenshot(self):
         """执行全屏截图"""
         try:
-            # 1. 暂时隐藏桌宠窗口
-            self.hide()
-
-            # 2. 等待一小段时间确保界面更新
-            QTimer.singleShot(200, self._do_full_screenshot)
+            if self.hide_pet_during_screenshot:
+                print("全屏截图 - 隐藏桌宠模式")
+                # 1. 暂时隐藏桌宠窗口
+                self.hide()
+                # 2. 等待一小段时间确保界面更新
+                QTimer.singleShot(self.screenshot_hide_delay, self._do_full_screenshot)
+            else:
+                print("全屏截图 - 保持桌宠显示模式")
+                # 直接截图，不隐藏桌宠
+                self._do_full_screenshot()
 
         except Exception as e:
             print(f"全屏截图失败: {e}")
-            self.show()  # 出错时重新显示
+            if self.hide_pet_during_screenshot:
+                self.show()  # 出错时重新显示
 
     def _do_full_screenshot(self):
         """实际执行全屏截图"""
@@ -1873,8 +1954,9 @@ class DesktopPet(QMainWindow):
             # 保存截图
             saved_path = self.save_screenshot(screenshot, "fullscreen")
 
-            # 重新显示桌宠
-            self.show()
+            if self.hide_pet_during_screenshot:
+                # 重新显示桌宠
+                self.show()
 
             # 播放截图成功动画
             self.play_screenshot_success_animation(saved_path)
@@ -1882,7 +1964,8 @@ class DesktopPet(QMainWindow):
         except Exception as e:
             print(f"执行全屏截图失败: {e}")
             # 确保窗口重新显示
-            self.show()
+            if self.hide_pet_during_screenshot:
+                self.show()
 
     def on_region_selected(self, x, y, width, height):
         """处理矩形选择结果"""
@@ -1899,15 +1982,17 @@ class DesktopPet(QMainWindow):
             # 保存截图
             saved_path = self.save_screenshot(screenshot, "region")
 
-            # 重新显示桌宠
-            self.show()
+            if self.hide_pet_during_screenshot:
+                # 重新显示桌宠
+                self.show()
 
             # 播放成功动画
             self.play_screenshot_success_animation(saved_path)
 
         except Exception as e:
             print(f"矩形截图失败: {e}")
-            self.show()
+            if self.hide_pet_during_screenshot:
+                self.show()
 
     def start_region_screenshot(self):
         """开始矩形选择截图"""
@@ -1916,15 +2001,24 @@ class DesktopPet(QMainWindow):
             self.screen_selector = ScreenSelector()
             self.screen_selector.selection_made.connect(self.on_region_selected)  # type: ignore
 
-            # 2. 暂时隐藏桌宠
-            self.hide()
+            if self.hide_pet_during_screenshot:
+                print("矩形选择截图 - 隐藏桌宠模式")
+                # 2. 暂时隐藏桌宠
+                self.hide()
+            else:
+                print("矩形选择截图 - 保持桌宠显示模式")
+                # 桌宠保持显示，但确保选择器在最上层
+                self.screen_selector.setWindowFlags(
+                    self.screen_selector.windowFlags() | Qt.WindowType.WindowStaysOnTopHint
+                )
 
             # 3. 显示选择器
             self.screen_selector.show()
 
         except Exception as e:
             print(f"启动矩形截图失败: {e}")
-            self.show()
+            if self.hide_pet_during_screenshot:
+                self.show()
 
     def play_screenshot_success_animation(self, screenshot_path):
         """播放截图成功动画"""

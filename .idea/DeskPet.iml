@@ -3,6 +3,7 @@
   <component name="NewModuleRootManager">
     <content url="file://$MODULE_DIR$">
       <excludeFolder url="file://$MODULE_DIR$/.venv" />
+      <excludeFolder url="file://$MODULE_DIR$/screenshots" />
     </content>
     <orderEntry type="jdk" jdkName="uv (DeskPet) (2)" jdkType="Python SDK" />
     <orderEntry type="sourceFolder" forTests="false" />
