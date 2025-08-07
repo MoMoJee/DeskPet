@@ -1,0 +1,34 @@
+{
+    "window": {
+        "width": 120,
+        "height": 120,
+        "x": -1,
+        "y": -1,
+        "always_on_top": true,
+        "transparency": 1.0
+    },
+    "animation": {
+        "frame_rate": 500,
+        "auto_play": true,
+        "current_animation": "idle"
+    },
+    "behavior": {
+        "follow_mouse": false,
+        "random_movement": true,
+        "click_response": true,
+        "auto_hide": false,
+        "auto_hide_time": 30
+    },
+    "sound": {
+        "enabled": true,
+        "volume": 0.5,
+        "click_sound": "click.wav",
+        "idle_sound": "idle.wav"
+    },
+    "appearance": {
+        "skin": "default",
+        "size_scale": 1.0,
+        "flip_horizontal": false,
+        "show_shadow": true
+    }
+}
