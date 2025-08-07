@@ -3,15 +3,16 @@
 这个文件包含桌宠的主要功能实现
 """
 import sys
-import time
+from datetime import datetime
 from enum import Enum
 
 from PyQt6.QtWidgets import (
     QMainWindow, QLabel, QMenu, QSystemTrayIcon,
-    QVBoxLayout, QWidget, QMessageBox, QProgressBar
+    QVBoxLayout, QWidget, QMessageBox, QProgressBar, QApplication
 )
 
-from PyQt6.QtCore import Qt, QTimer, QPoint, pyqtSignal, QTime, QPropertyAnimation, QEasingCurve, QObject, QThread
+from PyQt6.QtCore import Qt, QTimer, QPoint, pyqtSignal, QTime, QPropertyAnimation, QEasingCurve, QObject, QThread, \
+    QRect
 from PyQt6.QtGui import QPixmap, QAction, QIcon, QCursor, QPainter, QColor, QLinearGradient
 
 import os
@@ -84,407 +85,96 @@ class ClickProgressBar(QProgressBar):
         self.fade_animation.setDuration(150)  # 150ms淡入淡出
 
 
-class ScreenshotDetector(QObject):
-    """截屏检测器类 - 在单独线程中运行"""
-
-    # 定义信号
-    screenshot_detected = pyqtSignal(str)  # 检测到截屏时发出信号，参数为可能的文件路径
+class ScreenSelector(QWidget):
+    """屏幕区域选择器"""
+    selection_made = pyqtSignal(int, int, int, int)  # x, y, width, height
 
     def __init__(self):
         super().__init__()
-        self.is_running = False
-        self.hook = None
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint |
+                            Qt.WindowType.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setWindowState(Qt.WindowState.WindowFullScreen)
 
-        # Windows 常用截屏快捷键
-        self.screenshot_keys = {
-            # Print Screen 键
-            0x2C: "PrintScreen",
-            # Alt + Print Screen
-            (0x12, 0x2C): "Alt+PrintScreen",
-            # Win + Shift + S (Windows 截图工具)
-            (0x5B, 0x10, 0x53): "Win+Shift+S",
-        }
+        self.start_point = QPoint()
+        self.end_point = QPoint()
+        self.selecting = False
+        self.selection_rect = None
 
-        # 按键状态跟踪
-        self.pressed_keys = set()
-        self.last_screenshot_time = 0
-        self.screenshot_cooldown = 1.0  # 防止重复检测的冷却时间（秒）
+        # 设置鼠标光标
+        self.setCursor(QCursor(Qt.CursorShape.CrossCursor))
 
-        # Windows API 函数引用
-        self.user32 = None
-        self.kernel32 = None
-        self.hook_proc = None
+    def mousePressEvent(self, event):
+        """鼠标按下开始选择"""
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.start_point = event.pos()
+            self.selecting = True
 
-        if WINDOWS_API_AVAILABLE:
-            self.setup_windows_hook()
+    def mouseMoveEvent(self, event):
+        """鼠标移动更新选择区域"""
+        if self.selecting:
+            self.end_point = event.pos()
+            self.update()  # 触发重绘
 
-    def setup_windows_hook(self):
-        """设置 Windows 系统钩子"""
-        try:
-            print("🔧 开始初始化Windows API...")
+    def mouseReleaseEvent(self, event):
+        """鼠标释放完成选择"""
+        if event.button() == Qt.MouseButton.LeftButton and self.selecting:
+            self.end_point = event.pos()
+            self.selecting = False
 
-            # 获取 Windows API 函数
-            self.user32 = ctypes.windll.user32
-            self.kernel32 = ctypes.windll.kernel32
+            # 计算选择矩形
+            x = min(self.start_point.x(), self.end_point.x())
+            y = min(self.start_point.y(), self.end_point.y())
+            width = abs(self.end_point.x() - self.start_point.x())
+            height = abs(self.end_point.y() - self.start_point.y())
 
-            # 定义常量
-            self.WH_KEYBOARD_LL = 13
-            self.WM_KEYDOWN = 0x0100
-            self.WM_KEYUP = 0x0101
-            self.WM_SYSKEYDOWN = 0x0104
-            self.WM_SYSKEYUP = 0x0105
-
-            # 定义 KBDLLHOOKSTRUCT 结构体
-            class KBDLLHOOKSTRUCT(ctypes.Structure):
-                _fields_ = [
-                    ("vkCode", wintypes.DWORD),
-                    ("scanCode", wintypes.DWORD),
-                    ("flags", wintypes.DWORD),
-                    ("time", wintypes.DWORD),
-                    ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong))
-                ]
-
-            self.KBDLLHOOKSTRUCT = KBDLLHOOKSTRUCT
-
-            # 定义钩子函数类型 - 关键修复：确保正确的调用约定
-            self.HOOKPROC = ctypes.WINFUNCTYPE(
-                ctypes.c_int,  # 返回类型
-                ctypes.c_int,  # nCode
-                wintypes.WPARAM,  # wParam
-                wintypes.LPARAM  # lParam
-            )
-
-            # 设置函数签名 - 关键修复：明确指定参数和返回类型
-            self.user32.SetWindowsHookExW.argtypes = [
-                ctypes.c_int,  # idHook
-                self.HOOKPROC,  # lpfn
-                wintypes.HINSTANCE,  # hMod
-                wintypes.DWORD  # dwThreadId
-            ]
-            self.user32.SetWindowsHookExW.restype = wintypes.HANDLE
-
-            self.user32.CallNextHookEx.argtypes = [
-                wintypes.HANDLE,  # hhk
-                ctypes.c_int,  # nCode
-                wintypes.WPARAM,  # wParam
-                wintypes.LPARAM  # lParam
-            ]
-            self.user32.CallNextHookEx.restype = ctypes.c_int
-
-            self.user32.UnhookWindowsHookEx.argtypes = [wintypes.HANDLE]
-            self.user32.UnhookWindowsHookEx.restype = wintypes.BOOL
-
-            self.kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
-            self.kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
-
-            self.kernel32.GetLastError.argtypes = []
-            self.kernel32.GetLastError.restype = wintypes.DWORD
-
-            # 创建钩子处理函数 - 关键修复：确保函数对象不被垃圾回收
-            self.hook_proc = self.HOOKPROC(self.low_level_keyboard_proc)
-
-            print("✅ Windows API 初始化完成")
-            print("✅ 截屏检测器初始化成功")
-
-        except Exception as e:
-            print(f"❌ 初始化截屏检测器失败: {e}")
-            import traceback
-            traceback.print_exc()
-            self.hook_proc = None
-
-    def check_screenshot_combination(self, current_time):
-        """检查是否按下了截屏组合键"""
-        # 防止重复检测
-        if current_time - self.last_screenshot_time < self.screenshot_cooldown:
-            return
-
-        print(f"🔍 检查截屏组合键，当前按键: {[hex(k) for k in self.pressed_keys]}")
-
-        # 检查 Print Screen 键
-        if 0x2C in self.pressed_keys:  # VK_SNAPSHOT (Print Screen)
-            screenshot_type = "PrintScreen"
-
-            # 检查修饰键
-            alt_pressed = (0x12 in self.pressed_keys or  # VK_MENU (Alt)
-                           0xA4 in self.pressed_keys or  # VK_LMENU (Left Alt)
-                           0xA5 in self.pressed_keys)  # VK_RMENU (Right Alt)
-
-            if alt_pressed:
-                screenshot_type = "Alt+PrintScreen"
-
-            print(f"🎯 检测到截屏组合: {screenshot_type}")
-            self.on_screenshot_detected(screenshot_type)
-            self.last_screenshot_time = current_time
-            return
-
-        # 检查 Win + Shift + S 组合
-        win_pressed = (0x5B in self.pressed_keys or  # VK_LWIN (Left Windows)
-                       0x5C in self.pressed_keys)  # VK_RWIN (Right Windows)
-
-        shift_pressed = (0x10 in self.pressed_keys or  # VK_SHIFT (通用Shift)
-                         0xA0 in self.pressed_keys or  # VK_LSHIFT (Left Shift)
-                         0xA1 in self.pressed_keys)  # VK_RSHIFT (Right Shift)
-
-        s_pressed = 0x53 in self.pressed_keys  # 'S' key
-
-        print(f"🔍 Win+Shift+S检查: Win={win_pressed}, Shift={shift_pressed}, S={s_pressed}")
-
-        if win_pressed and shift_pressed and s_pressed:
-            print("🎯 检测到截屏组合: Win+Shift+S")
-            self.on_screenshot_detected("Win+Shift+S")
-            self.last_screenshot_time = current_time
-
-    def low_level_keyboard_proc(self, nCode, wParam, lParam):
-        """低级键盘钩子处理函数"""
-        if nCode >= 0:
-            try:
-                # 获取键盘信息
-                kb_struct = ctypes.cast(lParam, ctypes.POINTER(self.KBDLLHOOKSTRUCT)).contents
-                vk_code = kb_struct.vkCode
-
-                # 调试信息：打印相关按键事件
-                debug_keys = [0x2C, 0x12, 0xA4, 0xA5, 0x10, 0xA0, 0xA1, 0x5B, 0x5C, 0x53]  # 扩展监控范围
-                if vk_code in debug_keys:
-                    key_names = {
-                        0x2C: "PrintScreen",
-                        0x12: "Alt",
-                        0xA4: "LAlt",
-                        0xA5: "RAlt",
-                        0x10: "Shift",
-                        0xA0: "LShift",  # 这是你实际按下的键
-                        0xA1: "RShift",
-                        0x5B: "LWin",
-                        0x5C: "RWin",
-                        0x53: "S"
-                    }
-                    key_name = key_names.get(vk_code, f"Key_{vk_code:02X}")
-                    action = "按下" if wParam in (self.WM_KEYDOWN, self.WM_SYSKEYDOWN) else "释放"
-                    print(f"🔍 键盘事件: {key_name} {action} (vkCode: 0x{vk_code:02X})")
-
-                current_time = time.time()
-
-                if wParam in (self.WM_KEYDOWN, self.WM_SYSKEYDOWN):
-                    # 按键按下
-                    self.pressed_keys.add(vk_code)
-                    if vk_code in debug_keys:  # 只在相关按键时打印
-                        print(f"🔍 当前按下的键: {[hex(k) for k in sorted(self.pressed_keys)]}")
-                    self.check_screenshot_combination(current_time)
-
-                elif wParam in (self.WM_KEYUP, self.WM_SYSKEYUP):
-                    # 按键释放
-                    self.pressed_keys.discard(vk_code)
-
-            except Exception as e:
-                print(f"⚠️ 键盘钩子处理错误: {e}")
-                import traceback
-                traceback.print_exc()
-
-        # 调用下一个钩子
-        try:
-            return self.user32.CallNextHookEx(None, nCode, wParam, lParam)
-        except Exception as e:
-            print(f"⚠️ CallNextHookEx 错误: {e}")
-            return 0
-
-    def on_screenshot_detected(self, screenshot_type):
-        """检测到截屏时的处理"""
-        print(f"🖼️ 检测到截屏操作: {screenshot_type}")
-
-        # 发出信号，通知主线程
-        placeholder_path = f"截屏检测 ({screenshot_type})"
-        self.screenshot_detected.emit(placeholder_path)
-
-    def start_detection(self):
-        """开始截屏检测"""
-        if not WINDOWS_API_AVAILABLE:
-            print("❌ Windows API 不可用")
-            return False
-
-        if not self.hook_proc:
-            print("❌ 钩子处理函数未初始化")
-            return False
-
-        if self.is_running:
-            print("⚠️ 截屏检测已在运行")
-            return True
-
-        try:
-            print("🚀 开始安装键盘钩子...")
-
-            # 关键修复：获取当前 Python 解释器的模块句柄
-            # 不使用 GetModuleHandleW(None)，而是获取包含钩子函数的实际模块
-
-            # 方法1：尝试获取当前 Python 解释器模块
-            python_dll = None
-            for name in ["python3.dll", "python311.dll", "python310.dll", "python39.dll", "python38.dll"]:
-                try:
-                    python_dll = self.kernel32.GetModuleHandleW(name)
-                    if python_dll:
-                        print(f"✅ 找到Python模块: {name}, 句柄: 0x{python_dll:x}")
-                        break
-                except:
-                    continue
-
-            # 方法2：如果找不到Python DLL，使用kernel32.dll
-            if not python_dll:
-                python_dll = self.kernel32.GetModuleHandleW("kernel32.dll")
-                if python_dll:
-                    print(f"✅ 使用kernel32.dll模块句柄: 0x{python_dll:x}")
-                else:
-                    print("❌ 无法获取任何可用的模块句柄")
-                    return False
-
-            print(f"🔧 最终使用模块句柄: 0x{python_dll:x}")
-            print(f"🔧 钩子类型: {self.WH_KEYBOARD_LL}")
-            print(f"🔧 钩子函数: {self.hook_proc}")
-
-            # 安装键盘钩子
-            self.hook = self.user32.SetWindowsHookExW(
-                self.WH_KEYBOARD_LL,  # 低级键盘钩子
-                self.hook_proc,  # 钩子处理函数
-                python_dll,  # 模块句柄
-                0  # 全局钩子（所有线程）
-            )
-
-            print(f"🔧 返回的钩子句柄: {self.hook}")
-
-            if self.hook and self.hook != wintypes.HANDLE(0).value:
-                self.is_running = True
-                print("✅ 键盘钩子安装成功！")
-                print("✅ 截屏检测已启动")
-                print("🧪 测试方法: 按下任意键（A, B, C等）看是否有键盘事件输出")
-                print("🧪 如果没有任何键盘事件输出，说明钩子权限不足")
-                return True
+            # 只有在有效选择区域时才发送信号
+            if width > 10 and height > 10:
+                self.selection_made.emit(x, y, width, height)  # type: ignore
             else:
-                # 获取详细错误信息
-                error_code = self.kernel32.GetLastError()
-                error_messages = {
-                    0: "未知错误（GetLastError返回0）",
-                    5: "访问被拒绝 - 需要管理员权限",
-                    87: "参数错误",
-                    126: "找不到指定的模块",
-                    127: "找不到指定的程序",
-                    1428: "无效的钩子句柄",
-                    1429: "无效的钩子筛选器",
-                    1430: "无效的钩子过程",
-                }
-                error_msg = error_messages.get(error_code, f"未知错误 (代码: {error_code})")
-                print(f"❌ 安装键盘钩子失败: {error_msg}")
+                # 选择区域太小，直接关闭
+                self.close()
 
-                # 详细的解决建议
-                if error_code == 5:
-                    print("💡 解决方案: 以管理员身份运行程序")
-                elif error_code == 126:
-                    print("💡 解决方案: 模块定位问题，检查Python环境")
-                    print("💡 尝试: 重新安装Python或使用不同版本")
-                elif error_code == 1430:
-                    print("💡 解决方案: 钩子函数问题，检查函数签名")
+    def keyPressEvent(self, event):
+        """按ESC键取消选择"""
+        if event.key() == Qt.Key.Key_Escape:
+            self.close()
 
-                return False
+    def paintEvent(self, event):
+        """绘制选择框"""
+        painter = QPainter(self)
 
-        except Exception as e:
-            print(f"❌ 启动截屏检测异常: {e}")
-            import traceback
-            traceback.print_exc()
-            return False
+        # 绘制半透明遮罩
+        painter.fillRect(self.rect(), QColor(0, 0, 0, 100))
 
-    def stop_detection(self):
-        """停止截屏检测"""
-        if self.hook and self.is_running:
-            try:
-                print("🛑 正在停止键盘钩子...")
-                result = self.user32.UnhookWindowsHookEx(self.hook)
-                if result:
-                    print("✅ 键盘钩子已成功移除")
-                else:
-                    error_code = self.kernel32.GetLastError()
-                    print(f"⚠️ 移除键盘钩子失败，错误码: {error_code}")
+        if self.selecting and self.start_point != self.end_point:
+            # 计算选择矩形
+            x = min(self.start_point.x(), self.end_point.x())
+            y = min(self.start_point.y(), self.end_point.y())
+            width = abs(self.end_point.x() - self.start_point.x())
+            height = abs(self.end_point.y() - self.start_point.y())
 
-                self.hook = None
-                self.is_running = False
+            selection_rect = QRect(x, y, width, height)
 
-            except Exception as e:
-                print(f"❌ 停止截屏检测失败: {e}")
+            # 清除选择区域的遮罩（显示原始屏幕内容）
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
+            painter.fillRect(selection_rect, QColor(0, 0, 0, 0))
 
+            # 绘制选择框边框
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+            painter.setPen(QColor(255, 0, 0, 255))  # 红色边框
+            painter.drawRect(selection_rect)
 
-class ScreenshotDetectorThread(QThread):
-    """截屏检测线程"""
+            # 绘制尺寸信息
+            if width > 50 and height > 20:
+                size_text = f"{width} × {height}"
+                painter.setPen(QColor(255, 255, 255, 255))
+                painter.drawText(selection_rect.bottomLeft() + QPoint(5, -5), size_text)
 
-    def __init__(self):
-        super().__init__()
-        self.detector = ScreenshotDetector()
-        self.should_stop = False
-
-    def run(self):
-        """线程运行函数"""
-        print("🚀 截屏检测线程启动")
-
-        if not self.detector.start_detection():
-            print("❌ 无法启动截屏检测，退出线程")
-            return
-
-        # Windows 消息循环
-        if WINDOWS_API_AVAILABLE:
-            try:
-                print("🔄 进入Windows消息循环...")
-
-                user32 = ctypes.windll.user32
-                msg = wintypes.MSG()
-
-                while not self.should_stop and self.detector.is_running:
-                    try:
-                        # 使用 GetMessageW 进行阻塞式消息获取
-                        bRet = user32.GetMessageW(
-                            ctypes.byref(msg),
-                            None,  # 获取所有窗口的消息
-                            0,  # 最小消息值
-                            0  # 最大消息值
-                        )
-
-                        if bRet == 0:  # WM_QUIT
-                            print("📨 收到WM_QUIT消息，退出消息循环")
-                            break
-                        elif bRet == -1:  # 错误
-                            error = ctypes.windll.kernel32.GetLastError()
-                            print(f"⚠️ GetMessage错误: {error}")
-                            break
-
-                        # 处理消息
-                        user32.TranslateMessage(ctypes.byref(msg))
-                        user32.DispatchMessageW(ctypes.byref(msg))
-
-                    except Exception as e:
-                        print(f"⚠️ 消息循环内部错误: {e}")
-                        break
-
-            except Exception as e:
-                print(f"❌ 消息循环错误: {e}")
-                import traceback
-                traceback.print_exc()
-
-        print("🔚 消息循环结束")
-        self.detector.stop_detection()
-
-    def stop(self):
-        """停止线程"""
-        print("🛑 请求停止截屏检测线程")
-        self.should_stop = True
-
-        if hasattr(self, 'detector'):
-            self.detector.stop_detection()
-
-        # 向消息循环发送退出消息
-        if WINDOWS_API_AVAILABLE:
-            try:
-                # 获取当前线程ID并发送WM_QUIT消息
-                kernel32 = ctypes.windll.kernel32
-                user32 = ctypes.windll.user32
-                thread_id = kernel32.GetCurrentThreadId()
-                user32.PostThreadMessageW(thread_id, 0x0012, 0, 0)  # WM_QUIT
-                print("📨 已发送WM_QUIT消息")
-            except Exception as e:
-                print(f"⚠️ 发送退出消息失败: {e}")
-
+    def closeEvent(self, event):
+        """关闭事件"""
+        # 确保发送父窗口显示信号
+        event.accept()
 
 class DesktopPet(QMainWindow):
     """
@@ -548,7 +238,7 @@ class DesktopPet(QMainWindow):
         self.click_distance_threshold = 5  # 点击时允许的最大移动距离
         self.long_click_threshold = 500  # 长点击的时间阈值（毫秒）
         self.double_click_interval = 500  # 双击间隔时间（毫秒）
-        self.click_sequence_timeout = 1800  # 点击序列超时时间（毫秒）
+        self.click_sequence_timeout = 1000  # 点击序列超时时间（毫秒）
 
         # 动画相关变量
         self.animation_timer = QTimer()  # 动画定时器
@@ -577,11 +267,6 @@ class DesktopPet(QMainWindow):
         self.move_animation.setDuration(800)  # 动画持续时间
         self.move_animation.setEasingCurve(QEasingCurve.Type.OutBack)  # 回弹效果
 
-        # 截屏检测相关变量
-        self.screenshot_paths: List[str] = []  # 截屏路径列表
-        self.max_screenshot_history = 100  # 最大保存截屏历史数量
-        self.screenshot_detector_thread: Optional[ScreenshotDetectorThread] = None
-
         # 创建系统托盘图标
         # TODO: 替换为你的托盘图标路径
         tray_icon_path = "resources/icons/doro.png"
@@ -597,11 +282,11 @@ class DesktopPet(QMainWindow):
         self.ui_height = 80  # 目标高度
         self.init_ui()
 
-        # 初始化截屏检测
-        self.init_screenshot_detection()
-
         # 初始化系统托盘
         self.init_system_tray()
+
+        # 初始化截图系统
+        self.setup_screenshot_system()
 
         # 初始化动画系统
         # TODO: 在这里设置你想要的动画帧尺寸，默认和初始化时的UI尺寸一致
@@ -968,44 +653,6 @@ class DesktopPet(QMainWindow):
                     "frames": self.create_text_animation(gesture_name),
                     "config": config
                 }
-
-    def init_screenshot_detection(self):
-        """初始化截屏检测功能"""
-        print("🚀 初始化截屏检测功能...")
-
-        if not WINDOWS_API_AVAILABLE:
-            print("❌ 当前系统不支持截屏检测功能")
-            return
-
-        # 检查管理员权限
-        is_admin = self.is_admin()
-        print(f"👑 管理员权限: {'✅ 是' if is_admin else '❌ 否'}")
-
-        if not is_admin:
-            print("⚠️ 警告: 未以管理员身份运行，可能导致钩子安装失败")
-            print("💡 建议: 右键程序 -> '以管理员身份运行'")
-
-        try:
-            # 创建截屏检测线程
-            self.screenshot_detector_thread = ScreenshotDetectorThread()
-
-            # 连接信号
-            self.screenshot_detector_thread.detector.screenshot_detected.connect(
-                self.on_screenshot_detected
-            )
-
-            # 启动检测线程
-            self.screenshot_detector_thread.start()
-            print("🔧 截屏检测线程已启动")
-
-            # 延迟检查启动状态
-            QTimer.singleShot(3000, self.check_screenshot_detection_status)
-
-        except Exception as e:
-            print(f"❌ 初始化截屏检测失败: {e}")
-            import traceback
-            traceback.print_exc()
-            self.screenshot_detector_thread = None
 
     def setup_demo_animation(self):
         """设置演示动画（在没有实际图片时使用）"""
@@ -2087,7 +1734,11 @@ class DesktopPet(QMainWindow):
             # 例如：打招呼动画
         elif pattern == "SSS":
             print("执行：三连击动作")
-            # 例如：转圈动画
+            print("执行：全屏截图")
+            self.take_full_screenshot()
+        elif pattern == "SSL":  # 二短一长击 = 矩形选择截图
+            print("执行：矩形选择截图")
+            self.start_region_screenshot()
         elif pattern == "SLS":
             print("执行：短-长-短动作")
             # 例如：摩尔斯电码风格动画
@@ -2125,15 +1776,6 @@ class DesktopPet(QMainWindow):
         # 停止所有定时器
         self.animation_timer.stop()
 
-        # 停止截屏检测
-        if self.screenshot_detector_thread:
-            print("正在停止截屏检测...")
-            self.screenshot_detector_thread.stop()
-            self.screenshot_detector_thread.wait(3000)  # 等待最多3秒
-            if self.screenshot_detector_thread.isRunning():
-                print("强制终止截屏检测线程")
-                self.screenshot_detector_thread.terminate()
-
         # 隐藏系统托盘图标
         self.tray_icon.hide()
 
@@ -2153,115 +1795,169 @@ class DesktopPet(QMainWindow):
                 self.demo_frame = (self.demo_frame + 1) % len(self.demo_texts)
                 self.pet_label.setText(f"{self.demo_texts[self.demo_frame]}\n桌面宠物")
 
-    # ============ 截屏检测相关方法 ============
-    def check_screenshot_detection_status(self):
-        """检查截屏检测状态"""
-        if (self.screenshot_detector_thread and
-                hasattr(self.screenshot_detector_thread.detector, 'is_running') and
-                self.screenshot_detector_thread.detector.is_running):
-            print("✅ 截屏检测功能正常运行")
-            print("🎯 支持检测: Print Screen, Alt+Print Screen, Win+Shift+S")
-        else:
-            print("❌ 截屏检测功能未能正常启动")
-            print("💡 请检查管理员权限或系统兼容性")
+    # ========== 截图相关函数 ============
+    def capture_full_screen(self):
+        """全屏截图"""
+        # 获取主屏幕
+        screen = QApplication.primaryScreen()
+        # 截取整个屏幕
+        screenshot = screen.grabWindow(0)  # type: ignore
+        return screenshot
 
-    def is_admin(self) -> bool:
-        """检查是否以管理员身份运行"""
+    def capture_region(self, x, y, width, height):
+        """指定区域截图"""
+        screen = QApplication.primaryScreen()
+        # 截取指定矩形区域
+        screenshot = screen.grabWindow(0, x, y, width, height)  # type: ignore
+        return screenshot
+
+    def setup_screenshot_system(self):
+        """初始化截图系统"""
         try:
-            if WINDOWS_API_AVAILABLE:
-                return ctypes.windll.shell32.IsUserAnAdmin()
-            return False
-        except:
-            return False
+            # 创建截图文件夹
+            self.screenshot_folder = os.path.join(os.getcwd(), "screenshots")
+            os.makedirs(self.screenshot_folder, exist_ok=True)
 
-    def on_screenshot_detected(self, screenshot_info: str):
-        """响应截屏检测事件"""
-        print(f"🖼️  检测到系统截屏: {screenshot_info}")
+            # 截图路径列表
+            self.screenshot_paths = []
 
-        # 添加到截屏路径列表
-        self.add_screenshot_path(screenshot_info)
+            print(f"截图系统初始化成功，截图将保存到: {self.screenshot_folder}")
 
-        # 播放截屏检测动画（可选）
-        self.play_screenshot_detected_animation()
+        except Exception as e:
+            print(f"截图系统初始化失败: {e}")
 
-        # TODO: 这里可以添加更多处理逻辑
-        # 比如：自动处理截屏文件、显示通知等
+    def generate_screenshot_filename(self):
+        """生成基于时间的文件名"""
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]  # 精确到毫秒
+        return f"screenshot_{timestamp}.png"
 
-    def add_screenshot_path(self, screenshot_path: str):
-        """添加截屏路径到列表"""
-        # 添加时间戳
-        from datetime import datetime
-        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        screenshot_entry = f"[{timestamp}] {screenshot_path}"
+    def save_screenshot(self, screenshot, screenshot_type="full"):
+        """保存截图并更新路径列表"""
+        filename = self.generate_screenshot_filename()
+        filepath = os.path.join(self.screenshot_folder, filename)
 
-        # 添加到列表开头
-        self.screenshot_paths.insert(0, screenshot_entry)
+        # 保存截图
+        screenshot.save(filepath, "PNG")
 
-        # 限制列表长度
-        if len(self.screenshot_paths) > self.max_screenshot_history:
-            self.screenshot_paths = self.screenshot_paths[:self.max_screenshot_history]
+        # 添加到路径列表
+        screenshot_info = {
+            "filename": filename,
+            "filepath": filepath,
+            "timestamp": datetime.now(),
+            "type": screenshot_type,
+            "size": os.path.getsize(filepath)
+        }
+        self.screenshot_paths.append(screenshot_info)
 
-        print(f"📋 截屏历史已更新，当前共 {len(self.screenshot_paths)} 条记录")
-        self.print_screenshot_history()
+        return filepath
 
-    def print_screenshot_history(self):
-        """打印截屏历史记录"""
-        print("\n" + "=" * 60)
-        print("📸 截屏历史记录:")
-        print("=" * 60)
+    def take_full_screenshot(self):
+        """执行全屏截图"""
+        try:
+            # 1. 暂时隐藏桌宠窗口
+            self.hide()
 
-        if not self.screenshot_paths:
-            print("暂无截屏记录")
-        else:
-            for i, entry in enumerate(self.screenshot_paths[:10], 1):  # 只显示最近10条
-                print(f"  {i:2d}. {entry}")
+            # 2. 等待一小段时间确保界面更新
+            QTimer.singleShot(200, self._do_full_screenshot)
 
-            if len(self.screenshot_paths) > 10:
-                print(f"  ... 还有 {len(self.screenshot_paths) - 10} 条更早的记录")
+        except Exception as e:
+            print(f"全屏截图失败: {e}")
+            self.show()  # 出错时重新显示
 
-        print("=" * 60 + "\n")
+    def _do_full_screenshot(self):
+        """实际执行全屏截图"""
+        try:
+            # 截取屏幕
+            screenshot = QApplication.primaryScreen().grabWindow(0)  # type: ignore
 
-    def get_screenshot_paths(self) -> List[str]:
-        """获取截屏路径列表"""
-        return self.screenshot_paths.copy()
+            # 保存截图
+            saved_path = self.save_screenshot(screenshot, "fullscreen")
 
-    def clear_screenshot_history(self):
-        """清空截屏历史"""
-        self.screenshot_paths.clear()
-        print("截屏历史已清空")
+            # 重新显示桌宠
+            self.show()
 
-    def play_screenshot_detected_animation(self):
-        """播放截屏检测动画"""
-        print("🎭 播放截屏检测动画")
-        # TODO: 可以添加专门的截屏检测动画
-        # self.play_gesture_animation("screenshot_detected")
+            # 播放截图成功动画
+            self.play_screenshot_success_animation(saved_path)
 
-        # 临时显示检测到截屏的提示
-        if hasattr(self, 'pet_label') and self.original_style:
-            original_text = self.pet_label.text()
-            original_style = self.pet_label.styleSheet()
+        except Exception as e:
+            print(f"执行全屏截图失败: {e}")
+            # 确保窗口重新显示
+            self.show()
 
-            # 显示截屏检测提示
-            self.pet_label.setText("📸\n检测到截屏!\n")
+    def on_region_selected(self, x, y, width, height):
+        """处理矩形选择结果"""
+        try:
+            # 关闭选择器
+            if hasattr(self, 'screen_selector'):
+                self.screen_selector.close()
 
-            screenshot_style = """
+            print(f"选择区域: x={x}, y={y}, width={width}, height={height}")
+
+            # 截取选定区域
+            screenshot = QApplication.primaryScreen().grabWindow(0, x, y, width, height)  # type: ignore
+
+            # 保存截图
+            saved_path = self.save_screenshot(screenshot, "region")
+
+            # 重新显示桌宠
+            self.show()
+
+            # 播放成功动画
+            self.play_screenshot_success_animation(saved_path)
+
+        except Exception as e:
+            print(f"矩形截图失败: {e}")
+            self.show()
+
+    def start_region_screenshot(self):
+        """开始矩形选择截图"""
+        try:
+            # 1. 创建选择器窗口
+            self.screen_selector = ScreenSelector()
+            self.screen_selector.selection_made.connect(self.on_region_selected)  # type: ignore
+
+            # 2. 暂时隐藏桌宠
+            self.hide()
+
+            # 3. 显示选择器
+            self.screen_selector.show()
+
+        except Exception as e:
+            print(f"启动矩形截图失败: {e}")
+            self.show()
+
+    def play_screenshot_success_animation(self, screenshot_path):
+        """播放截图成功动画"""
+        print(f"📸 截图保存成功: {screenshot_path}")
+
+        # 显示临时成功提示
+        if hasattr(self, 'pet_label'):
+            # 保存当前内容
+            original_content = self.pet_label.text() if self.pet_label.text() else None
+            original_pixmap = self.pet_label.pixmap()
+
+            # 显示成功消息
+            self.pet_label.setText("📸\n截图成功!\n已保存")
+            self.pet_label.setStyleSheet("""
                 QLabel {
-                    color: #FF6F00;
-                    background-color: rgba(255, 245, 157, 220);
-                    border: 2px solid #FFA000;
+                    color: #4CAF50;
+                    background-color: rgba(200, 255, 200, 220);
+                    border: 2px solid #4CAF50;
                     border-radius: 10px;
                     padding: 10px;
                     font-size: 12px;
                     font-weight: bold;
                 }
-            """
-            self.pet_label.setStyleSheet(screenshot_style)
+            """)
 
-            # 1.5秒后恢复
-            QTimer.singleShot(1500, lambda: self.restore_after_screenshot_animation(original_text, original_style))
+            # 2秒后恢复原始内容
+            def restore_content():
+                if original_content:
+                    self.pet_label.setText(original_content)
+                    self.pet_label.setStyleSheet("")  # 清除样式
+                elif original_pixmap:
+                    self.pet_label.setPixmap(original_pixmap)
+                    self.pet_label.setStyleSheet("")
+                print("恢复桌宠原始外观")
 
-    def restore_after_screenshot_animation(self, original_text: str, original_style: str):
-        """截屏动画后恢复原状"""
-        if hasattr(self, 'pet_label'):
-            self.pet_label.setText(original_text)
-            self.pet_label.setStyleSheet(original_style)
+            QTimer.singleShot(2000, restore_content)
