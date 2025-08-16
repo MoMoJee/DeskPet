@@ -18,6 +18,18 @@ from PyQt6.QtGui import QPixmap, QAction, QIcon, QCursor, QPainter, QColor, QLin
 import os
 from typing import TYPE_CHECKING, Optional, List
 
+import socket
+import threading
+import json
+from enum import Enum
+
+class ExternalAnimationState(Enum):
+    """外部动画状态枚举"""
+    IDLE = "idle"                    # 正常待机状态
+    EXTERNAL_PLAYING = "external"    # 正在播放外部动画
+    GESTURE_OVERRIDE = "gesture"     # 手势动画覆盖状态
+
+
 # Windows API 相关导入
 if sys.platform == "win32":
     try:
@@ -186,6 +198,9 @@ class DesktopPet(QMainWindow):
     drag_detected: pyqtSignal = pyqtSignal(DragType)  # 拖拽检测信号
     click_sequence_detected: pyqtSignal = pyqtSignal(list)  # 点击序列检测信号
     pet_clicked: pyqtSignal = pyqtSignal()  # 桌宠被点击时发出的信号
+    # 添加外部API信号
+    external_animation_start_requested: pyqtSignal = pyqtSignal(str, bool, bool)  # 动画名称, 循环, 优先级
+    external_animation_stop_requested: pyqtSignal = pyqtSignal()  # 停止外部动画信号
 
     # 初始化
     def __init__(self):
@@ -271,6 +286,20 @@ class DesktopPet(QMainWindow):
         self.move_animation.setDuration(800)  # 动画持续时间
         self.move_animation.setEasingCurve(QEasingCurve.Type.OutBack)  # 回弹效果
 
+        # === 外部接口系统 ===
+        self.external_animation_state = ExternalAnimationState.IDLE
+        self.current_external_animation = None  # 当前外部动画名称
+        self.external_animation_priority = False  # 外部动画是否有优先权
+
+        # 网络接口配置
+        self.api_port = 9999  # API端口
+        self.api_server = None
+        self.api_thread = None
+        self.api_running = False
+
+        # 初始化外部接口
+        self.init_external_api()
+
         # 创建系统托盘图标
         # TODO: 替换为你的托盘图标路径
         tray_icon_path = "resources/icons/doro.png"
@@ -318,6 +347,11 @@ class DesktopPet(QMainWindow):
         # 连接自定义信号
         self.drag_detected.connect(self.on_drag_detected)
         self.click_sequence_detected.connect(self.on_click_sequence_detected)
+
+        # 连接外部API信号
+        self.external_animation_start_requested.connect(self.start_external_animation)
+        self.external_animation_stop_requested.connect(self.stop_external_animation)
+
         # 连接进度更新信号
         self.click_progress_timer.timeout.connect(self.update_click_progress) # type: ignore
         # 连接手势动画定时器
@@ -605,8 +639,6 @@ class DesktopPet(QMainWindow):
                     "fast": False
                 }
             },
-
-            # 其他动画配置保持不变...
             "slow_shake": {
                 "frames_folder": "resources/animations/shake",
                 "frame_duration": 100,
@@ -649,6 +681,13 @@ class DesktopPet(QMainWindow):
 
             "file_received_multiple": {
                 "frames_folder": "resources/animations/file_received_multiple",
+                "frame_duration": 60,
+                "loop": False,
+                "total_duration": 1500,
+                "movement": None
+            },
+            "working_1": {
+                "frames_folder": "resources/animations/working_1",
                 "frame_duration": 60,
                 "loop": False,
                 "total_duration": 1500,
@@ -716,15 +755,24 @@ class DesktopPet(QMainWindow):
         return text_animations.get(gesture_name, ["🐾", "❓", "🐾"])
 
     def play_gesture_animation(self, gesture_name):
-        """播放手势动画"""
+        """播放手势动画（修改版本，考虑外部动画优先级）"""
         if gesture_name not in self.gesture_animation_frames:
             print(f"未找到手势动画: {gesture_name}")
             return
 
-        # 停止当前的手势动画
+        # 检查是否有优先级高的外部动画在播放
+        if (self.external_animation_state == ExternalAnimationState.EXTERNAL_PLAYING and
+                self.external_animation_priority):
+            print(f"外部动画有优先权，手势动画 {gesture_name} 被忽略")
+            return
+
+        # 如果有外部动画但无优先权，暂时切换状态
+        if self.external_animation_state == ExternalAnimationState.EXTERNAL_PLAYING:
+            self.external_animation_state = ExternalAnimationState.GESTURE_OVERRIDE
+
+        # 原有的手势动画逻辑
         self.stop_gesture_animation()
 
-        # 获取动画数据
         animation_data = self.gesture_animation_frames[gesture_name]
         frames = animation_data["frames"]
         config = animation_data["config"]
@@ -735,7 +783,6 @@ class DesktopPet(QMainWindow):
 
         print(f"开始播放手势动画: {gesture_name}")
 
-        # 设置当前动画
         self.current_gesture_animation = gesture_name
         self.current_gesture_frame = 0
         self.gesture_animation_loop = config["loop"]
@@ -744,21 +791,29 @@ class DesktopPet(QMainWindow):
         # 暂停待机动画
         self.animation_timer.stop()
 
-        # 播放第一帧
         self.show_gesture_frame(0)
 
-        # 启动手势动画定时器
         frame_duration = config["frame_duration"]
         self.gesture_animation_timer.start(frame_duration)
 
-        # 执行附加的移动动画
         if config.get("movement"):
             self.play_movement_animation(config["movement"])
 
-        # 设置总时长计时器 - 无论是否循环都要设置结束时间
+        # 设置手势动画结束后的处理
         if self.gesture_animation_duration > 0:
-            QTimer.singleShot(self.gesture_animation_duration, self.stop_gesture_animation)
-            print(f"设置动画总时长: {self.gesture_animation_duration}ms 后自动停止")
+            QTimer.singleShot(self.gesture_animation_duration, self.on_gesture_animation_finished)
+
+    def on_gesture_animation_finished(self):
+        """手势动画完成后的处理"""
+        # 如果之前有外部动画被手势动画打断，恢复它
+        if (self.external_animation_state == ExternalAnimationState.GESTURE_OVERRIDE and
+                self.current_external_animation):
+            print(f"手势动画完成，恢复外部动画: {self.current_external_animation}")
+            self.external_animation_state = ExternalAnimationState.EXTERNAL_PLAYING
+            self._play_external_animation_now(self.current_external_animation, True)
+        else:
+            # 正常停止手势动画
+            self.stop_gesture_animation()
 
     def show_gesture_frame(self, frame_index):
         """显示手势动画帧"""
@@ -977,10 +1032,7 @@ class DesktopPet(QMainWindow):
 
         print(f"停止手势动画: {self.current_gesture_animation}")
 
-        # 停止动画定时器
         self.gesture_animation_timer.stop()
-
-        # 重置变量
         self.current_gesture_animation = None
         self.current_gesture_frame = 0
 
@@ -988,8 +1040,14 @@ class DesktopPet(QMainWindow):
         self.scale_factor = 1.0
         self.rotation_angle = 0.0
 
-        # 恢复待机动画
-        self.animation_timer.start(100)
+        # 根据状态决定下一步
+        if (self.external_animation_state == ExternalAnimationState.EXTERNAL_PLAYING and
+                self.current_external_animation):
+            # 恢复外部动画
+            self._play_external_animation_now(self.current_external_animation, True)
+        else:
+            # 恢复待机动画
+            self.animation_timer.start(100)
 
     def update_transform_animation(self):
         """更新变换动画（缩放、旋转等）"""
@@ -1848,6 +1906,11 @@ class DesktopPet(QMainWindow):
 
     def quit_application(self):
         """退出应用程序"""
+        # 停止外部API服务
+        if self.api_running:
+            self.api_running = False
+            print("正在停止外部API服务...")
+
         # 停止所有定时器
         self.animation_timer.stop()
 
@@ -2055,3 +2118,218 @@ class DesktopPet(QMainWindow):
                 print("恢复桌宠原始外观")
 
             QTimer.singleShot(2000, restore_content)
+
+    # ============外部接口相关============
+    def init_external_api(self):
+        """初始化外部API接口"""
+        try:
+            self.api_running = True
+            self.api_thread = threading.Thread(target=self.run_api_server, daemon=True)
+            self.api_thread.start()
+            print(f"外部API服务启动成功，监听端口: {self.api_port}")
+        except Exception as e:
+            print(f"外部API服务启动失败: {e}")
+
+    def run_api_server(self):
+        """运行API服务器"""
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server_socket:
+                server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                server_socket.bind(('127.0.0.1', self.api_port))
+                server_socket.listen(5)
+                print(f"API服务器监听中: 127.0.0.1:{self.api_port}")
+
+                while self.api_running:
+                    try:
+                        server_socket.settimeout(1.0)  # 1秒超时，允许检查停止标志
+                        client_socket, address = server_socket.accept()
+
+                        # 在新线程中处理客户端连接
+                        client_thread = threading.Thread(
+                            target=self.handle_client_connection,
+                            args=(client_socket, address),
+                            daemon=True
+                        )
+                        client_thread.start()
+
+                    except socket.timeout:
+                        continue  # 超时后继续监听
+                    except Exception as e:
+                        if self.api_running:  # 只有在应该运行时才报错
+                            print(f"API服务器接受连接失败: {e}")
+
+        except Exception as e:
+            print(f"API服务器运行失败: {e}")
+
+    def handle_client_connection(self, client_socket, address):
+        """处理客户端连接"""
+        print(f"客户端连接: {address}")
+
+        try:
+            with client_socket:
+                while True:
+                    # 接收数据
+                    data = client_socket.recv(1024)
+                    if not data:
+                        break
+
+                    try:
+                        # 解析JSON命令
+                        command = json.loads(data.decode('utf-8'))
+                        print(f"收到命令: {command}")
+
+                        # 处理命令
+                        response = self.process_api_command(command)
+
+                        # 发送响应
+                        client_socket.send(json.dumps(response).encode('utf-8'))
+
+                    except json.JSONDecodeError:
+                        error_response = {"status": "error", "message": "Invalid JSON format"}
+                        client_socket.send(json.dumps(error_response).encode('utf-8'))
+                    except Exception as e:
+                        error_response = {"status": "error", "message": str(e)}
+                        client_socket.send(json.dumps(error_response).encode('utf-8'))
+
+        except Exception as e:
+            print(f"处理客户端连接失败: {e}")
+        finally:
+            print(f"客户端断开: {address}")
+
+    def process_api_command(self, command):
+        """处理API命令"""
+        try:
+            action = command.get("action")
+
+            if action == "play_animation":
+                animation_name = command.get("animation_name")
+                loop = command.get("loop", True)
+                priority = command.get("priority", False)
+
+                if animation_name:
+                    # 检查动画是否存在
+                    if animation_name not in self.gesture_animation_frames:
+                        return {"status": "error", "message": f"Animation not found: {animation_name}"}
+
+                    # 使用信号槽机制安全地调用GUI方法
+                    self.external_animation_start_requested.emit(animation_name, loop, priority)
+                    return {"status": "success", "message": f"Started animation: {animation_name}"}
+                else:
+                    return {"status": "error", "message": "Missing animation_name"}
+
+            elif action == "stop_animation":
+                self.external_animation_stop_requested.emit()
+                return {"status": "success", "message": "Animation stopped"}
+
+            elif action == "get_status":
+                return {
+                    "status": "success",
+                    "data": {
+                        "animation_state": self.external_animation_state.value,
+                        "current_animation": self.current_external_animation,
+                        "external_priority": self.external_animation_priority,
+                        "current_gesture": self.current_gesture_animation  # 添加当前手势动画信息
+                    }
+                }
+
+            elif action == "list_animations":
+                available_animations = list(self.gesture_animation_frames.keys())
+                return {
+                    "status": "success",
+                    "data": {"available_animations": available_animations}
+                }
+
+            else:
+                return {"status": "error", "message": f"Unknown action: {action}"}
+
+        except Exception as e:
+            return {"status": "error", "message": str(e)}
+
+    def start_external_animation(self, animation_name, loop=True, priority=False):
+        """开始播放外部动画（主线程中执行）"""
+        print(f"[主线程] 开始外部动画: {animation_name}, 循环: {loop}, 优先: {priority}")
+
+        # 检查动画是否存在
+        if animation_name not in self.gesture_animation_frames:
+            print(f"[主线程] 动画不存在: {animation_name}")
+            return False
+
+        # 设置外部动画状态
+        self.external_animation_state = ExternalAnimationState.EXTERNAL_PLAYING
+        self.current_external_animation = animation_name
+        self.external_animation_priority = priority
+
+        print(f"[主线程] 外部动画状态已更新: {self.external_animation_state.value}")
+
+        # 如果有优先权或当前没有手势动画在播放，立即播放
+        if priority or not self.current_gesture_animation:
+            self._play_external_animation_now(animation_name, loop)
+            print(f"[主线程] 立即播放外部动画: {animation_name}")
+        else:
+            print(f"[主线程] 外部动画 {animation_name} 等待手势动画完成")
+
+        return True
+
+    def stop_external_animation(self):
+        """停止外部动画（主线程中执行）"""
+        print("[主线程] 停止外部动画")
+
+        # 重置外部动画状态
+        old_state = self.external_animation_state
+        self.external_animation_state = ExternalAnimationState.IDLE
+        self.current_external_animation = None
+        self.external_animation_priority = False
+
+        print(f"[主线程] 外部动画状态: {old_state.value} -> {self.external_animation_state.value}")
+
+        # 如果当前播放的是外部动画，停止它
+        if self.current_gesture_animation and old_state == ExternalAnimationState.EXTERNAL_PLAYING:
+            print("[主线程] 停止当前播放的外部动画")
+            self.stop_gesture_animation()
+
+        # 恢复待机动画
+        if not self.current_gesture_animation:
+            print("[主线程] 恢复待机动画")
+            self.animation_timer.start(100)
+
+    def _play_external_animation_now(self, animation_name, loop=True):
+        """立即播放外部动画（主线程中执行）"""
+        print(f"[主线程] 立即播放外部动画: {animation_name}")
+
+        # 停止当前手势动画
+        if self.current_gesture_animation:
+            print(f"[主线程] 停止当前手势动画: {self.current_gesture_animation}")
+            self.stop_gesture_animation()
+
+        # 停止待机动画
+        print("[主线程] 停止待机动画")
+        self.animation_timer.stop()
+
+        # 播放外部动画（无时间限制，持续循环）
+        self.current_gesture_animation = animation_name
+        self.current_gesture_frame = 0
+        self.gesture_animation_loop = loop
+        self.gesture_animation_duration = 0  # 0表示无时间限制
+
+        print(f"[主线程] 设置动画参数: {animation_name}, 循环: {loop}")
+
+        # 获取动画配置
+        animation_data = self.gesture_animation_frames[animation_name]
+        config = animation_data["config"]
+        frame_duration = config["frame_duration"]
+
+        print(f"[主线程] 动画配置: 帧时长={frame_duration}ms, 帧数={len(animation_data['frames'])}")
+
+        # 显示第一帧
+        self.show_gesture_frame(0)
+        print("[主线程] 显示第一帧")
+
+        # 启动动画定时器
+        self.gesture_animation_timer.start(frame_duration)
+        print(f"[主线程] 启动动画定时器，间隔: {frame_duration}ms")
+
+        # 执行移动动画（如果有）
+        if config.get("movement"):
+            print("[主线程] 执行移动动画")
+            self.play_movement_animation(config["movement"])
+

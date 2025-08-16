@@ -27,4 +27,4 @@ def gif_to_frames(gif_path, output_dir):
 
 
 # 使用示例
-gif_to_frames("resources/animations/doro_eat.gif", "resources/animations/file_drag_hover")
+gif_to_frames("resources/animations/doro_working.gif", "resources/animations/working_1")
